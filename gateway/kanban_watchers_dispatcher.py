@@ -127,10 +127,11 @@ class _UntrustedCapRead(Exception):
 
 
 def _spawn_cap(raw: Any) -> Optional[int]:
-    # bool is an int subclass, and ``max_spawn: yes`` is a typo, not a cap of 1.
-    if raw is None or (isinstance(raw, int) and not isinstance(raw, bool)):
-        return raw
-    raise _UntrustedCapRead(f"kanban.max_spawn={raw!r} is not an integer")
+    # One parser for every dispatch path (CLI `hermes kanban dispatch` too): 0 = paused.
+    try:
+        return _kbd().parse_spawn_cap(raw)
+    except _kbd().SpawnCapError as exc:
+        raise _UntrustedCapRead(str(exc)) from exc
 
 
 def _positive_cap(key: str, raw: Any) -> Optional[int]:

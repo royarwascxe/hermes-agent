@@ -73,14 +73,21 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         max_in_progress = kbd.resolve_max_in_progress(
             kbd._positive_int(_kanban_cfg.get("max_in_progress"), None)
         )
-        # CLI --max is the more explicit signal, so it wins over kanban.max_spawn.
-        cli_max = getattr(args, "max", None)
-        max_spawn = (
-            cli_max if cli_max is not None else kbd._positive_int(_kanban_cfg.get("max_spawn"), None)
+        # kanban.max_spawn: 0 is a drain pause (gw restart window), same parser as the
+        # gateway. A pause beats --max unless --force; a positive cap yields to --max.
+        max_spawn, paused = kbd.resolve_cli_spawn_cap(
+            _kanban_cfg.get("max_spawn"), getattr(args, "max", None),
+            force=bool(getattr(args, "force", False)),
         )
-    except Exception:
+    except Exception as exc:  # health: allow BLE001 -- unreadable config must not lift a drain pause
         default_assignee = max_in_progress_per_profile = max_in_progress = None
-        max_spawn = getattr(args, "max", None)
+        if getattr(args, "force", False):
+            max_spawn, paused = getattr(args, "max", None), None
+        else:
+            max_spawn, paused = 0, f"config.yaml could not be read ({type(exc).__name__}); pass --force"
+    if paused:
+        print(f"dispatch paused ({paused}): no workers spawned this pass; "
+              "ready cards stay queued until spawning resumes", file=sys.stderr)
     with kbc.connect_closing() as conn:
         res = kbd.dispatch_once(
             conn,
@@ -113,6 +120,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "paused": paused,
         }, ascii=True)
         return 0
     print(f"Reclaimed:    {res.reclaimed}")

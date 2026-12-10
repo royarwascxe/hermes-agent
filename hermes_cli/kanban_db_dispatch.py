@@ -1734,6 +1734,62 @@ def configured_max_in_progress() -> Optional[int]:
     return ival if ival >= 1 else None
 
 
+class SpawnCapError(ValueError):
+    """``kanban.max_spawn`` holds something that is not an integer."""
+
+
+def parse_spawn_cap(raw: Any) -> Optional[int]:
+    """``kanban.max_spawn`` as every dispatch entry point reads it.
+
+    ``None`` = uncapped. Any integer is the live board cap, kept as is: ``0``
+    (or below) means *paused*, because ``running >= cap`` always holds and no
+    ready or review task spawns. Operators drain the board for a restart with
+    ``max_spawn: 0``, so this must never collapse to "unset". Anything else
+    (``"0"``, ``yes``, a float) raises :class:`SpawnCapError`: a caller that has
+    a last good cap keeps it, a one-shot caller fails closed.
+    """
+    # bool is an int subclass, and ``max_spawn: yes`` is a typo, not a cap of 1.
+    if raw is None or (isinstance(raw, int) and not isinstance(raw, bool)):
+        return raw
+    raise SpawnCapError(f"kanban.max_spawn={raw!r} is not an integer")
+
+
+def spawn_paused(cap: Optional[int]) -> bool:
+    """True when a parsed spawn cap pauses all spawning (``max_spawn <= 0``)."""
+    return cap is not None and cap <= 0
+
+
+def resolve_cli_spawn_cap(
+    raw_config: Any, cli_max: Optional[int], *, force: bool = False,
+) -> tuple[Optional[int], Optional[str]]:
+    """``(max_spawn, paused_reason)`` for a one-shot CLI dispatch pass.
+
+    A config pause (``kanban.max_spawn <= 0``, e.g. a restart drain) wins over
+    ``--max`` unless ``force``; a positive config cap still yields to ``--max``.
+    A config value that is not an integer pauses too (there is no last good cap
+    to keep), unless ``force``. ``paused_reason`` is None when spawning may run.
+    """
+    try:
+        cfg_cap = parse_spawn_cap(raw_config)
+    except SpawnCapError as exc:
+        if force:
+            return cli_max, None
+        return 0, f"{exc}; fix config.yaml or pass --force"
+    if spawn_paused(cfg_cap) and not force:
+        return 0, f"kanban.max_spawn={cfg_cap}"
+    if cli_max is not None:
+        return cli_max, (f"--max {cli_max}" if spawn_paused(cli_max) else None)
+    if spawn_paused(cfg_cap):  # forced past a pause with no --max: uncapped
+        return None, None
+    return cfg_cap, None
+
+
+def configured_max_spawn() -> Optional[int]:
+    """Read and parse ``kanban.max_spawn`` from config (raises :class:`SpawnCapError`)."""
+    from hermes_cli.config import load_config_readonly
+    return parse_spawn_cap(((load_config_readonly() or {}).get("kanban") or {}).get("max_spawn"))
+
+
 def count_running_tasks(conn: sqlite3.Connection) -> int:
     """Number of tasks in ``status='running'``.
 
@@ -2696,15 +2752,23 @@ def run_daemon(
                 with contextlib.suppress(ValueError, OSError):
                     signal.signal(sig, _handle)
 
+    last_cfg_spawn: Optional[int] = None
     while not stop_event.is_set():
         try:
             # Re-resolved every tick (config load is mtime-cached) so operator
             # edits apply without a restart.
             max_in_progress = resolve_max_in_progress(configured_max_in_progress())
+            tick_max_spawn = max_spawn
+            if max_spawn is None:
+                # kanban.max_spawn (0 = drain pause) with the gateway's rule: a value
+                # that is not an integer keeps the last good cap.
+                with contextlib.suppress(SpawnCapError):
+                    last_cfg_spawn = configured_max_spawn()
+                tick_max_spawn = last_cfg_spawn
             with contextlib.closing(_kbc.connect()) as conn:
                 res = dispatch_once(
                     conn,
-                    max_spawn=max_spawn,
+                    max_spawn=tick_max_spawn,
                     max_in_progress=max_in_progress,
                     failure_limit=failure_limit,
                 )
