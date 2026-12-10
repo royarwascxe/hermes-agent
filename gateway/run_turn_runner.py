@@ -23,6 +23,7 @@ from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
 from gateway.config import Platform
+from gateway.media_refusal import pop_model_note
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.base_exec_approval import ea_default_reason_text
@@ -1038,6 +1039,17 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         if note:
             ctx.message = note + "\n\n" + ctx.message
 
+    def _prepend_media_refusal_note(self, persist_override: Optional[Any]) -> Optional[Any]:
+        """Prepend the one-shot "your MEDIA: attachment was refused" note (``gateway/media_refusal``)
+        to the API message and return the persist override that keeps it out of the stored user row."""
+        ctx = self._ctx
+        note = pop_model_note(ctx.session_key)
+        if not note:
+            return persist_override
+        clean = persist_override if persist_override is not None else ctx.message
+        ctx.message = note + "\n\n" + (ctx.message or "")
+        return clean
+
     def _resume_note_interactive(self) -> bool:
         """Interactive platforms report the restore and ask what next; event platforms (webhook,
         API server) continue the work — nobody is present to answer."""
@@ -1108,6 +1120,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         if isinstance(ctx.message, str) and not ctx.message.strip() and resume_pending:
             ctx.message = build_resume_recovery_note(
                 resume_reason, "", interactive=self._resume_note_interactive(), history=agent_history)
+        # Last: the resume branches and the safety net read ctx.message as the user's own text
+        # (empty = the auto-resume turn), and the note stays out of whatever row they chose.
+        persist_override = self._prepend_media_refusal_note(persist_override)
         return persist_override, ctx.persist_user_timestamp
 
     def _native_image_run_message(self):

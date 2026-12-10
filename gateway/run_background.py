@@ -6,6 +6,7 @@ import os
 from typing import Optional
 
 from agent.i18n import t
+from gateway.media_refusal import join_notice, user_notice
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.session import SessionSource
@@ -132,10 +133,12 @@ class GatewayBackgroundMixin:
             images, media_files, text_content = [], [], ""
             if response:
                 media_files, response = adapter.extract_media(response)
-                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=(dropped := []))
                 from gateway.platforms.docker_media_paths import hand_back_unreadable_media
                 await hand_back_unreadable_media([p for p, _ in media_files])
                 images, text_content = adapter.extract_images(response)
+                # A fresh one-off conversation: the user hears about a refused file, no model note.
+                text_content = join_notice(text_content, user_notice(dropped))
             if text_content:
                 await adapter.send(chat_id=source.chat_id, content=header + text_content, metadata=_thread_metadata)
             elif not images and not media_files:

@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional, cast
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
 from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
+from gateway.media_refusal import notify_refused_after_stream, refused_hint
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionEntry, SessionSource, SessionStore
@@ -235,10 +236,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     async def _deliver_media_from_response(
         self, response: str, event: MessageEvent, adapter, thread_metadata: Optional[dict[str, Any]] = None,
-        footer_line: str = "",
+        footer_line: str = "", session_key: str = "",
     ) -> bool:
         """Deliver explicit attachments from an already-streamed response (text already delivered).
         Returns True when ``footer_line`` rode the last photo's caption (``runtime_footer``, #74547).
+        A refused ``MEDIA:`` gets one short notice message and a note for the model's next turn under
+        ``session_key`` (default: the source's key), the key ``_prepare_turn_message`` pops.
         EXPLICIT-ONLY, unlike the non-streaming path in ``gateway/platforms/base.py``: a bare local
         path in a streamed reply is shown text or stale inspected content, and promoting it sent
         files the model never asked for. MEDIA tags are NOT deduped against prior turns (a final-reply
@@ -260,7 +263,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             # profile's media policy (its strict / allow-dir / recency settings and cache roots).
             with self._media_delivery_scope_for_source(event.source):
                 media_files, cleaned = adapter.extract_media(response)
-                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+                media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=(dropped := []))
+                hint = refused_hint() if dropped else ""  # the routed profile's, while its scope is live
                 await hand_back_unreadable_media([p for p, _ in media_files])
             # Strip image URLs (parity with the non-streaming chain); no extract_local_files here.
             # Do NOT deduplicate explicit MEDIA tags against prior turns here (#73771). This rescan is
@@ -312,6 +316,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         await adapter.send_document(chat_id=chat_id, file_path=media_path, metadata=_thread_meta)
                 except Exception as e:
                     logger.warning("[%s] Post-stream media delivery failed: %s", adapter.name, e)
+            if dropped:
+                await notify_refused_after_stream(self, adapter, event.source, dropped, hint, session_key, _thread_meta)
         return captioned
 
 
@@ -398,7 +404,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             return True
         await self._deliver_media_from_response(
             response, MessageEvent(text="", source=source, message_id=event_message_id), adapter,
-            thread_metadata=metadata,
+            thread_metadata=metadata, session_key=session_key or "",
         )
         return True
 

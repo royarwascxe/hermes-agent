@@ -107,6 +107,11 @@ gateway:
     session_plural: "✅ Commandes approuvées (modèle approuvé pour cette session) ({count} commandes). L'agent reprend..."
     always_singular: "✅ Commande approuvée (modèle approuvé de manière permanente). L'agent reprend..."
     always_plural: "✅ Commandes approuvées (modèle approuvé de manière permanente) ({count} commandes). L'agent reprend..."
+  media_refused:
+    notice: "⚠️ Impossible de joindre {files}."
+    reason_denied: "pas dans un dossier autorisé"
+    reason_missing: "fichier introuvable"
+    more: "et {count} de plus"
   background:
     usage: "Usage : /bg <prompt>\nExemple : /bg Résume les meilleures histoires HN d'aujourd'hui\n\nExécute le prompt dans une session séparée. Vous pouvez continuer à discuter — le résultat apparaîtra ici une fois terminé."
     started: "🔄 Tâche d'arrière-plan démarrée : « {preview} »\nID de tâche : {task_id}\nVous pouvez continuer à discuter — les résultats apparaîtront ici une fois terminés."

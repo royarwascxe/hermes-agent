@@ -102,6 +102,11 @@ gateway:
     session_plural: "✅ Comandi approvati (modello approvato per questa sessione) ({count} comandi). L'agente sta riprendendo..."
     always_singular: "✅ Comando approvato (modello approvato in modo permanente). L'agente sta riprendendo..."
     always_plural: "✅ Comandi approvati (modello approvato in modo permanente) ({count} comandi). L'agente sta riprendendo..."
+  media_refused:
+    notice: "⚠️ Impossibile allegare {files}."
+    reason_denied: "non in una cartella consentita"
+    reason_missing: "file non trovato"
+    more: "e altri {count}"
   background:
     usage: "Uso: /bg <prompt>\nEsempio: /bg Riassumi le principali notizie di HN di oggi\n\nEsegue il prompt in una sessione separata. Puoi continuare a chattare — il risultato apparirà qui al termine."
     started: "🔄 Attività in background avviata: \"{preview}\"\nID attività: {task_id}\nPuoi continuare a chattare — i risultati appariranno al termine."

@@ -1408,6 +1408,19 @@ Sessions that are mid-turn, the `protect_recent` most recently used ones, and an
 Agent cache pressure: anon RSS 6802MB over budget 6656MB — evicting 5 LRU session(s): ...
 ```
 
+## Gateway Media Delivery
+
+`gateway.strict: true` delivers a `MEDIA:` attachment only from the profile's cache, a directory in `gateway.media_delivery_allow_dirs`, or (with `trust_recent_files`) a file written within `trust_recent_files_seconds`. A refused attachment is no longer silent: the user gets one line naming the file (never its folder), such as `⚠️ Couldn't attach report.png (not in an allowed folder).`, and the agent's next turn starts with a note that the file was not delivered. "File not found" is reported only for a path inside an allowed folder; anywhere else every refusal reads the same, so the notice never reveals whether a file exists on the host.
+
+```yaml
+gateway:
+  strict: true
+  media_delivery_allow_dirs: [/srv/reports]
+  media_refused_hint: "Write reports with the publish-report skill (it saves to /srv/reports), then send the MEDIA: line again."
+```
+
+By default that note tells the agent the delivery policy refused the file, to say so plainly to the user, and not to copy the file somewhere else to get around the policy. Only when every refused file was simply missing from an allowed folder does it suggest saving the generated file there and sending again. `media_refused_hint` replaces this default advice (for example, to name a vetted tool that publishes files to an allowed folder). Each profile uses its own hint.
+
 ## Context Engine
 
 The context engine controls how conversations are managed when approaching the model's token limit. The built-in `compressor` engine uses lossy summarization (see [Context Compression](../developer-guide/context-compression-and-caching.md)). Plugin engines can replace it with alternative strategies.

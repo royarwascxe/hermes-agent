@@ -115,6 +115,17 @@ def media_delivery_trust_recent_seconds() -> str:
     return os.environ.get(_TRUST_RECENT_SECONDS_ENV, "")
 
 
+def media_refused_hint() -> str:
+    """``gateway.media_refused_hint`` of the ACTIVE profile (``""`` when unset). Read from
+    config.yaml in both cases, never bridged: it is behaviour, not a secret, and only consulted on
+    a refusal, so no ``HERMES_*`` env twin."""
+    cfg = _routed_gateway_cfg()
+    if cfg is None:
+        cfg = _load_gateway_cfg()
+    hint = cfg.get("media_refused_hint")
+    return hint.strip() if isinstance(hint, str) else ""
+
+
 def _load_gateway_cfg(config: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     if config is None:
         try:

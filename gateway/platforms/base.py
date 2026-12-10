@@ -24,6 +24,7 @@ from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
 from gateway.media_policy import active_media_cache_roots
+from gateway.media_refusal import note_refusals
 from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
 from gateway.platforms.session_model import _SessionModelSettingsMixin
@@ -1067,8 +1068,10 @@ def _validated_delivery_path(raw_path, session_key: str, label: str,
                              dropped: Optional[list[dict]] = None) -> Optional[str]:
     """``validate_media_delivery_path`` plus the shared "Skipping unsafe ..." warning. A path the
     host cannot see is retried against the active remote sandbox (ssh/modal/...; #466). When
-    ``dropped`` is a list, a rejected path is appended as ``{"path", "reason"}`` so the caller can
-    report the drop instead of booking a delivery that never happened (#115908)."""
+    ``dropped`` is a list, a rejected path is appended as ``{"path", "reason", "in_allowed_root"}``
+    so the caller can report the drop instead of booking a delivery that never happened (#115908);
+    ``in_allowed_root`` is judged in the caller's (routed) media scope, so a user-facing notice can
+    say "missing" there and nowhere else (no host existence oracle)."""
     raw = str(raw_path)
     safe_path = validate_media_delivery_path(raw, session_key=session_key)
     if not safe_path:
@@ -1080,8 +1083,16 @@ def _validated_delivery_path(raw_path, session_key: str, label: str,
         reason = "not found on this host" if not _existing_regular_file(raw) else "denied by the delivery policy"
         logger.warning("Skipping %s (%s): %s", label, reason, _log_safe_path(raw))
         if dropped is not None:
-            dropped.append({"path": raw, "reason": reason})
+            dropped.append({"path": raw, "reason": reason, "in_allowed_root": _under_allowed_root(raw)})
     return safe_path
+
+
+def _under_allowed_root(raw: str) -> bool:
+    """``raw`` (expanded, resolved non-strictly: it may not exist) lies under an allowlist root."""
+    path = _resolve_path(Path(_normalize_media_tag_path(raw) or raw), expand=True)
+    return path is not None and any(
+        (root := _resolve_path(r, expand=True)) is not None and _path_is_within(path, root)
+        for r in _media_delivery_allowed_roots())
 
 
 def _existing_regular_file(raw: str) -> bool:
@@ -4228,11 +4239,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
         with self._media_delivery_scope(event.source):
             media_files, response = self.extract_media(response)
-            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key)
+            media_files = self.filter_media_delivery_paths(media_files, session_key=session_key, dropped=(dropped := []))
             images, text_content = self.extract_images(response)
-            # Strip any remaining internal directives from message body (fixes #1561). _strip_media_directives
-            # shares MEDIA_TAG_CLEANUP_RE, so a MEDIA: tag with an unknown extension is intentionally left in
-            # the body for extract_local_files below to pick up rather than silently dropped (#34517).
+            # Strip leftover directives (#1561); a MEDIA: tag with an unknown extension stays in the body
+            # for extract_local_files below rather than being silently dropped (#34517).
             text_content = _strip_media_directives(text_content).strip()
             if images:
                 logger.info("[%s] extract_images found %d image(s) in response (%d chars)", self.name, len(images), len(response))
@@ -4242,6 +4252,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
             from gateway.platforms.docker_media_paths import hand_back_unreadable_media
             await hand_back_unreadable_media([p for p, _ in media_files] + local_files)
+            text_content = note_refusals(text_content, dropped, session_key)  # in scope: routed hint
         history = (await self._bounded_history_media_paths_for_session(session_key)
                    if local_files else None)
         if history:
