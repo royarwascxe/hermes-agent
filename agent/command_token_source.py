@@ -34,7 +34,26 @@ _NO_TTL_REFRESH_SECONDS = 900.0
 
 
 class CommandTokenError(RuntimeError):
-    """A ``key_cmd`` failed to produce a usable token."""
+    """A ``key_cmd`` failed to produce a usable token. ``refusal`` is a one-line summary for logs
+    (``<label> exited N``); like the message it never carries the command or its output."""
+
+    def __init__(self, message: str, *, refusal: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.refusal = refusal or message
+
+
+def command_token_refusal(error: BaseException) -> Optional[CommandTokenError]:
+    """The ``CommandTokenError`` behind *error*, or None. SDKs call the key callable inside their
+    request and wrap its failure (``APIConnectionError`` from a ``CommandTokenError``), so the
+    refusal sits somewhere on the ``__cause__``/``__context__`` chain."""
+    current: Optional[BaseException] = error
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        if isinstance(current, CommandTokenError):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def materialize_probe_api_key(api_key: object) -> str:
@@ -75,7 +94,8 @@ def _mint(command: str, label: str) -> tuple[str, Optional[float]]:
         raise CommandTokenError(
             f"key_cmd for provider {label!r} exited {completed.returncode}. "
             f"Run that provider's key_cmd manually to see why "
-            f"(e.g. `databricks auth login` if its OAuth session expired)."
+            f"(e.g. `databricks auth login` if its OAuth session expired).",
+            refusal=f"{label} exited {completed.returncode}",
         )
 
     stdout = completed.stdout or ""

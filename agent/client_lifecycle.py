@@ -133,14 +133,8 @@ def _prepared_pool_key(provider: Any, entry: Any, api_key: str) -> str:
     return profile.prepare_pool_entry(entry, api_key) if profile is not None else api_key
 
 
-def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb_base_url: str, fb_api_mode: str) -> None:
-    """Install the fallback client(s) in place, honoring request_timeout_seconds (None = SDK default)."""
-    timeout = get_provider_request_timeout(fb_provider, fb_model)
-    if fb_provider == "bedrock" and fb_api_mode in ("anthropic_messages", "bedrock_converse"):
-        # Non-Mantle Bedrock: boto3-chain auth, no OpenAI/Anthropic SDK client to carry over.
-        from agent.bedrock_adapter import bind_bedrock_runtime
-        bind_bedrock_runtime(agent, fb_base_url, fb_api_mode)
-        return
+def fallback_client_credential(fb_client) -> Any:
+    """The credential *fb_client* signs with: its rotating key callable when one is installed."""
     # The SDK exposes an empty/stale api_key when a rotating source is installed.
     key_provider = vars(fb_client).get("_api_key_provider")
     if not callable(key_provider):
@@ -149,7 +143,18 @@ def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb
         real = getattr(fb_client, "_real_client", None)
         if real is not None:
             key_provider = vars(real).get("_api_key_provider")
-    credential = key_provider if callable(key_provider) else fb_client.api_key
+    return key_provider if callable(key_provider) else fb_client.api_key
+
+
+def _swap_fallback_clients(agent, fb_client, fb_provider: str, fb_model: str, fb_base_url: str, fb_api_mode: str) -> None:
+    """Install the fallback client(s) in place, honoring request_timeout_seconds (None = SDK default)."""
+    timeout = get_provider_request_timeout(fb_provider, fb_model)
+    if fb_provider == "bedrock" and fb_api_mode in ("anthropic_messages", "bedrock_converse"):
+        # Non-Mantle Bedrock: boto3-chain auth, no OpenAI/Anthropic SDK client to carry over.
+        from agent.bedrock_adapter import bind_bedrock_runtime
+        bind_bedrock_runtime(agent, fb_base_url, fb_api_mode)
+        return
+    credential = fallback_client_credential(fb_client)
     if fb_api_mode == "anthropic_messages":
         from agent.anthropic_adapter import build_anthropic_client
         from agent.anthropic_credentials import native_anthropic_fallback_token, anthropic_route_is_oauth

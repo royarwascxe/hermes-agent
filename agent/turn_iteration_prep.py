@@ -452,7 +452,7 @@ def apply_retry_restarts(
     ``_preflight_compression_blocked`` so the fallback gets a fresh preflight (#84733).
 
     The two refunding restart paths (redirect and rebuilt-for-fallback) are bounded by
-    ``max_retries`` via ``restart_count`` (restarts since the last response) so a runaway
+    ``max_retries`` (plus one per fallback-chain entry for rebuilt) via ``restart_count`` (restarts since the last response) so a runaway
     interrupt/redirect that keeps re-arming a restart flag cannot refund the budget
     forever and hold the turn lease indefinitely."""
 
@@ -529,7 +529,12 @@ def apply_retry_restarts(
 
     if _retry.restart_with_rebuilt_messages:
         restart_count += 1
-        if restart_count > max_retries:
+        # Each fallback activation arms this restart, so a cap of max_retries alone ended the turn on
+        # the chain's later legs right after a working provider was activated. One extra restart per
+        # chain entry lets a full walk reach the last leg; the cap stays a fixed number, so a chain
+        # that re-arms forever (primary restore resetting the index) still ends.
+        rebuilt_restart_cap = max_retries + len(getattr(agent, "_fallback_chain", None) or ())
+        if restart_count > rebuilt_restart_cap:
             # A stall/failure keeps re-escalating to the fallback chain: stop refunding the
             # iteration budget and re-issuing, or a runaway turn holds the turn lease
             # indefinitely (rebuilt restarts previously had no bound).
@@ -537,7 +542,7 @@ def apply_retry_restarts(
             logger.warning(
                 "Rebuilt-message restart limit (%s) exceeded; ending turn instead of "
                 "refunding the iteration budget indefinitely.",
-                max_retries,
+                rebuilt_restart_cap,
             )
             return _verdict("break")
         # A stall/failure escalated to the fallback chain: re-issue against the

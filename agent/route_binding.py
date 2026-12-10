@@ -60,6 +60,19 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     return RouteEntryClient(client, model, api_mode_explicit, api_mode, choice if client is not None else None)
 
 
+def _premint_key_cmd(client: Any, provider: str) -> None:
+    """Mint a ``key_cmd`` credential before the swap so a helper that refuses (a quota gate exiting
+    non-zero) raises ``CommandTokenError`` here, with the agent untouched, instead of on every
+    request attempt after it. The token is cached, so the first request reuses this mint."""
+    if provider in ("moa", "bedrock"):
+        return
+    from agent.client_lifecycle import fallback_client_credential
+    from agent.credential_source import KEY_CMD, credential_source
+    credential = fallback_client_credential(client)
+    if credential_source(credential) == KEY_CMD:
+        credential()
+
+
 def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                      commit_pool_choice: bool = True) -> Optional[tuple[str, str]]:
     """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
@@ -76,6 +89,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     client, model, api_mode_explicit, api_mode = route.client, route.model, route.api_mode_explicit, route.api_mode
     if client is None:
         return None
+    _premint_key_cmd(client, provider)
     if provider == "moa":
         # A MoA entry means the preset itself, exactly like ``provider: moa`` in config. The client
         # is the preset's aggregator and only proves the preset resolves; bind the facade with the

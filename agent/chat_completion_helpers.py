@@ -31,6 +31,7 @@ from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
+from agent.command_token_source import CommandTokenError, command_token_refusal
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
 from agent.chat_completion_headers import _chat_completion_capturing_headers
@@ -2023,6 +2024,10 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
             agent.runtime_capabilities = resolve_native_compaction_capabilities(
                 model=agent.model, base_url=agent.base_url, provider=fb_provider, is_codex_backend=fb_provider == "openai-codex")
             return True
+        except CommandTokenError as e:
+            # Not marked unavailable: a gated helper may mint again later this session.
+            logger.warning("Fallback skip: %s/%s key_cmd refused a token (%s)", fb_provider, fb_model, e.refusal)
+            continue
         except Exception as e:
             if fb_provider == "nous":
                 unavailable.add(fb_key)
@@ -3486,6 +3491,11 @@ class _StreamingCall(StreamingWaitMonitor):
         # poll loop raises InterruptedError).
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
+            return False
+        if command_token_refusal(e) is not None:
+            # The SDK wraps a key_cmd refusal as a connection error; a fresh connection asks the
+            # same helper again. The main loop classifies it and fails over.
+            self.result["error"] = e
             return False
         e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
         _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))

@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
+from agent.command_token_source import command_token_refusal
 from agent.retry_utils import reset_delay_from_message
 
 logger = logging.getLogger(__name__)
@@ -1056,6 +1057,10 @@ def _provider_special_cases(c: _Ctx) -> Optional[Verdict]:
     # Deterministic for this context: another provider would receive the same connector result.
     if c.code == "data_policy_denied":
         return _v(_R.data_policy_denied, retryable=False, should_fallback=False)
+    # A key_cmd that refused to mint (a quota gate exiting non-zero, an expired SSO session): the SDK
+    # wraps it as a connection error, but re-asking the helper gets the same answer — fall over now.
+    if command_token_refusal(c.error) is not None:
+        return _V_AUTH_FALLBACK
     welcome = _nous_welcome_tier(c)
     if welcome is not None:
         return welcome
