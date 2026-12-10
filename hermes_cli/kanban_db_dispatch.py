@@ -2743,8 +2743,7 @@ def run_daemon(
     def _handle(_signum, _frame):
         stop_event.set()
 
-    # Install handlers only on the main thread — tests call this inline from
-    # worker threads and signal() would raise there.
+    # Main thread only: tests call this inline from worker threads, where signal() raises.
     if threading.current_thread() is threading.main_thread():
         for sig_name in ("SIGINT", "SIGTERM"):
             sig = getattr(signal, sig_name, None)
@@ -2755,16 +2754,17 @@ def run_daemon(
     last_cfg_spawn: Optional[int] = None
     while not stop_event.is_set():
         try:
-            # Re-resolved every tick (config load is mtime-cached) so operator
-            # edits apply without a restart.
+            # Re-resolved every tick (config load is mtime-cached): operator edits apply at once.
             max_in_progress = resolve_max_in_progress(configured_max_in_progress())
             tick_max_spawn = max_spawn
             if max_spawn is None:
-                # kanban.max_spawn (0 = drain pause) with the gateway's rule: a value
-                # that is not an integer keeps the last good cap.
+                # kanban.max_spawn (0 = drain pause), gateway rule: a non-integer keeps the last good cap.
                 with contextlib.suppress(SpawnCapError):
                     last_cfg_spawn = configured_max_spawn()
                 tick_max_spawn = last_cfg_spawn
+            from gateway.dispatch_pause import gateway_restart_pause  # deferred: gateway.status costs ~70 ms
+            if gateway_restart_pause(_kb.kanban_home()) is not None:  # a gateway waiting to restart must reach idle
+                tick_max_spawn = 0
             with contextlib.closing(_kbc.connect()) as conn:
                 res = dispatch_once(
                     conn,

@@ -180,3 +180,16 @@ def report_restart_left_pending(label: str, home: Optional[Path] = None, *, supe
              "exits once idle (start it again with `hermes gateway run` if nothing relaunches it)")
     emit(f"  ↻ {label}: still running live work{f' ({what})' if what else ''} — left running; it {after}. "
          "`hermes update --force` stops it now.")
+
+
+# ``hermes gateway restart`` when its wait budget ran out with the graceful restart still pending:
+# the gateway is alive and restarts itself once idle, but the restart has not landed, so callers
+# (scripts, the Desktop app) must not read the exit as success. 1/2 are errors/usage, 75 is the
+# gateway's own service-restart code; ``hermes update`` keeps its own exit status.
+GATEWAY_RESTART_PENDING_EXIT_CODE = 3
+
+
+def exit_restart_still_pending(wait_budget_s: float) -> None:
+    """After :func:`leave_restart_pending` printed its "left running" line: say so and exit nonzero."""
+    print(f"  restart still pending after {int(wait_budget_s)}s; exit {GATEWAY_RESTART_PENDING_EXIT_CODE}")
+    raise SystemExit(GATEWAY_RESTART_PENDING_EXIT_CODE)

@@ -3579,7 +3579,8 @@ def systemd_stop(system: bool = False):
     print(f"✓ {_service_scope_label(system).capitalize()} service stopped")
 
 
-def systemd_restart(system: bool = False):
+def systemd_restart(system: bool = False) -> int | None:
+    """Returns the PID left running with its graceful restart still pending, else None."""
     system = _systemd_scope_preamble("restart", system, preflight_user=True)
     gateway_service_owner.refuse_foreign_systemd_unit("restart", system)
     # HERMES_HOME sync happens in refresh's systemd_unit_is_current gate; its os.environ mutation
@@ -3590,11 +3591,9 @@ def systemd_restart(system: bool = False):
     if pid is not None and probe_gateway_loop_liveness(pid) == GATEWAY_LOOP_WEDGED:
         # Event loop provably dead: SIGUSR1 can't drain it, so bounded SIGTERM → SIGKILL and let systemd relaunch.
         print(
-            # Health probe says the event loop is provably dead (#81642): the gateway cannot process a
-            # graceful shutdown, so waiting the full drain budget only stalls the restart (and `hermes
-            # update` behind it) for 180s. Bounded escalation instead: SIGTERM grace → SIGKILL → proceed,
-            # ~10s worst case. Never taken for a busy-but-alive gateway — a fresh heartbeat keeps the drain
-            # path (and the #86684 cron drain floor) fully intact.
+            # Loop provably dead (#81642): a drain wait only stalls the restart (and `hermes update`) 180s;
+            # SIGTERM grace → SIGKILL, ~10s. A busy-but-alive gateway (fresh heartbeat) keeps the drain path
+            # and the #86684 cron drain floor.
             f"⚠ Gateway PID {pid} event loop is unresponsive — "
             "skipping graceful drain and forcing a bounded stop..."
         )
@@ -3606,30 +3605,29 @@ def systemd_restart(system: bool = False):
         return
     if pid is not None:
         service_action = _systemd_graceful_restart_action(system, pid)
+        if service_action == RESTART_LEFT_PENDING:
+            return pid
         if service_action:
             _systemd_reset_and_run(service_action, system=system, previous_pid=pid)
-        return
+        return None
 
     if _recover_pending_systemd_restart(system=system, previous_pid=pid):
         return
     _systemd_reset_and_run("restart", system=system, previous_pid=pid)
 
 
+RESTART_LEFT_PENDING = "pending"  # _systemd_graceful_restart_action: live work outlived the wait
+
+
 def _systemd_graceful_restart_action(system: bool, pid: int) -> str | None:
     """SIGUSR1-drain the live gateway ``pid``; return the follow-up ``systemctl`` verb (``"start"`` /
-    ``"restart"``) the caller must still issue, or None when systemd already owns the relaunch."""
+    ``"restart"``) the caller must still issue, ``RESTART_LEFT_PENDING`` when live work outlived the
+    wait (the gateway restarts itself once idle), or None when systemd already owns the relaunch."""
     scope_label = _service_scope_label(system).capitalize()
-    # Graceful in-band restart, mirroring the systemd branch. Previously this sent a bare SIGTERM and waited
-    # ``_get_restart_drain_timeout()`` — which defaults to 0, so the wait could never succeed and every
-    # restart fell through to ``kickstart -k``. A bare SIGTERM also leaves ``restart_requested`` False, so
-    # the gateway exits 1 instead of 75 and reports itself to chat as "shutting down" rather than
-    # "restarting", losing the resume_pending handoff. SIGUSR1 is the drain-aware path: refuse new turns,
-    # wait for in-flight work (``agent.restart_after_turn_timeout``), then stop() within
-    # ``agent.restart_drain_timeout``. The wait budget must cover BOTH phases plus headroom (#77184) — the
-    # raw drain timeout covers only the second. Announce the wait BEFORE it runs: it can last the full
-    # budget while the old gateway finishes in-flight agent runs, and it streams into surfaces with no other
-    # feedback — the desktop updater's live output most of all, where a silent stop here reads as "update
-    # stuck" (#44515).
+    # SIGUSR1, not a bare SIGTERM: SIGTERM leaves ``restart_requested`` False (exit 1, not 75; "shutting
+    # down" in chat; the resume_pending handoff lost). The wait budget covers the idle wait AND the drain
+    # plus headroom (#77184). Announce the wait BEFORE it runs: surfaces with no other feedback (the
+    # desktop updater's live output) read a silent wait as "update stuck" (#44515).
     wait_budget = _get_restart_exit_wait_budget()
     print(
         f"⏳ {scope_label} service restarting gracefully (PID {pid}) — "
@@ -3640,7 +3638,7 @@ def _systemd_graceful_restart_action(system: bool, pid: int) -> str | None:
     born = get_process_start_time(pid)  # the identity signalled: a recycled PID never reads as pending
     if not _graceful_restart_via_sigusr1(pid, wait_budget, on_progress=drain_progress_reporter(budget_s=wait_budget)):
         if leave_restart_pending(pid, f"Gateway PID {pid}", start_time=born):  # the budget bounds the wait, never the work
-            return None
+            return RESTART_LEFT_PENDING
         print(f"⚠ Graceful restart did not complete within {int(wait_budget)}s; forcing a service restart...")
         return "restart"
 
@@ -4659,7 +4657,7 @@ def _service_backend(*, windows: bool = True) -> str | None:
     return None
 
 
-def _service_call(backend: str, verb: str, system: bool | None = False) -> None:
+def _service_call(backend: str, verb: str, system: bool | None = False) -> int | None:
     """Run ``verb`` (start/stop/restart/uninstall) on ``backend``. Names resolve at call time so tests
     can monkeypatch them; only systemd takes a scope, and ``system=None`` omits it (wizard restart).
     Each systemd/launchd verb refuses a definition pinning another HERMES_HOME itself."""
@@ -5329,7 +5327,9 @@ def _cmd_restart(args):
     if kind is not None:
         swallow = (RuntimeError, OSError) if kind == "windows" else ()
         try:
-            _service_call(kind, "restart", system)
+            if _service_call(kind, "restart", system) is not None:  # systemd/launchd: the PID left pending
+                from hermes_cli.update_cmd_drain_report import exit_restart_still_pending
+                exit_restart_still_pending(_get_restart_exit_wait_budget())
             return
         except (subprocess.CalledProcessError, *swallow):
             pass

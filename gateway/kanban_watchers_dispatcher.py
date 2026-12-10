@@ -14,7 +14,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.dispatch_pause import dispatch_pause_state, iso_utc
 from gateway.kanban_watchers_common import _board_slugs, _cap_int, _positive_int_setting, logger
+from gateway.restart_when_idle import _idle, _log_view
 
 
 def _kbc():
@@ -271,17 +273,21 @@ class _KanbanDispatcher:
         self.disabled_corrupt_boards.pop(slug, None)
         return True
 
-    def tick_once_for_board(self, slug: str) -> Optional[object]:
+    def tick_once_for_board(self, slug: str, max_spawn_override: Optional[int] = None) -> Optional[object]:
         """Run one dispatch_once for a specific board.
 
         The per-board DB is opened explicitly so boards never share a
-        connection or claim across each other.
+        connection or claim across each other. ``max_spawn_override`` replaces
+        the cap for this tick only (0 while a restart is pending); the shared
+        settings are never written, so a configured pause stays in force.
         """
         conn = None
         fingerprint = self.board_db_fingerprint(slug)
         if not self._quarantine_lifted(slug, fingerprint):
             return None
         kwargs = {k: v for k, v in asdict(self.settings).items() if k != "interval"}
+        if max_spawn_override is not None:
+            kwargs["max_spawn"] = max_spawn_override
         try:
             # No explicit init_db(): connect() runs the migration once per
             # process (see the matching note in the notifier collector).
@@ -313,9 +319,9 @@ class _KanbanDispatcher:
                 with contextlib.suppress(Exception):
                     conn.close()
 
-    def tick_once(self) -> list[tuple[str, Optional[object]]]:
+    def tick_once(self, max_spawn_override: Optional[int] = None) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
+        return [(slug, self.tick_once_for_board(slug, max_spawn_override)) for slug in self._board_slugs()]
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
@@ -442,3 +448,40 @@ def _log_spawn_results(results: Optional[list]) -> bool:
                 len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
             )
     return any_spawned
+
+
+# The dispatcher's view of a restart pause (gateway/dispatch_pause.py). The cap only warns: no
+# existing mechanism interrupts one managed kanban turn without charging the card a failure (an
+# interrupted turn exits 130 and is booked ``crashed``), so nothing is interrupted here.
+PAUSED_LOG_EVERY_S = 300.0
+
+
+class DispatchPauseMonitor:
+    """Per-dispatcher-loop state; ``observe`` once per tick, on the gateway loop."""
+
+    def __init__(self, cap_min: int) -> None:
+        self.cap_min = cap_min
+        self._paused = False
+        self._last_log: Optional[float] = None
+        self._cap_warned = False
+
+    def observe(self, runner, now: Optional[float] = None) -> bool:
+        """True when this tick must spawn nothing (any pause reason is set)."""
+        reasons, since = dispatch_pause_state(runner)
+        now = time.time() if now is None else now
+        if not reasons:
+            if self._paused:
+                logger.info("kanban dispatcher: dispatch resumed (restart pause cleared)")
+            self._paused, self._last_log, self._cap_warned = False, None, False
+            return False
+        if self._last_log is None or now - self._last_log >= PAUSED_LOG_EVERY_S:
+            logger.info("kanban dispatcher: dispatch paused: restart pending since %s (reasons: %s); "
+                        "running workers finish, no new kanban or review runs",
+                        iso_utc(since), ",".join(sorted(reasons)))
+            self._last_log = now
+        self._paused = True
+        if not self._cap_warned and now - since >= self.cap_min * 60 and not _idle(runner):
+            logger.warning("kanban dispatcher: restart pending for %d min past kanban.restart_drain_cap_min; "
+                           "still waiting on: %s", int((now - since) // 60), _log_view(runner._describe_active_work()))
+            self._cap_warned = True
+        return True

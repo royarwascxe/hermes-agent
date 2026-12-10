@@ -85,6 +85,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             max_spawn, paused = getattr(args, "max", None), None
         else:
             max_spawn, paused = 0, f"config.yaml could not be read ({type(exc).__name__}); pass --force"
+    if not paused and not getattr(args, "force", False):
+        # A gateway waiting to restart must reach idle; workers spawned here would hold it open.
+        from gateway.dispatch_pause import gateway_restart_pause  # deferred: gateway.status costs ~70 ms
+        restart = gateway_restart_pause(kb.kanban_home())
+        if restart is not None:
+            max_spawn, paused = 0, restart.describe()
     if paused:
         print(f"dispatch paused ({paused}): no workers spawned this pass; "
               "ready cards stay queued until spawning resumes", file=sys.stderr)

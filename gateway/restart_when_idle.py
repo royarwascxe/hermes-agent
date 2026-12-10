@@ -21,6 +21,7 @@ import logging
 import os
 import time
 
+from gateway.dispatch_pause import RESTART, UPDATE, add_dispatch_pause, drop_dispatch_pause, publish_dispatch_pause
 from gateway.run_watchers_idle import any_buffered_input
 from hermes_constants import get_hermes_home
 
@@ -227,6 +228,7 @@ async def await_idle(runner) -> bool:
             next_warn = now + max(warn_every, _STATUS_EVERY_S)
         if now - last_status >= _STATUS_EVERY_S:
             runner._scale_to_zero_status("draining", "restart wait: status mark failed")
+            publish_dispatch_pause(runner)
             last_status = now
         try:
             await asyncio.wait_for(force.wait(), timeout=_POLL_S)
@@ -243,6 +245,8 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
     if runner._restart_task_started:
         return False
     runner._restart_requested = True
+    # Each kanban run the dispatcher spawns is new work that keeps the gateway from going idle.
+    add_dispatch_pause(runner, RESTART)
     runner._restart_detached = detached
     runner._restart_via_service = via_service
     runner._restart_task_started = True
@@ -275,6 +279,7 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
                                "restart fails, a later detached /restart stops the gateway without relaunching it")
             runner._draining = False
             runner._restart_task_started = runner._restart_requested = False
+            drop_dispatch_pause(runner, RESTART, UPDATE)
             # Drop the failed restart's plan too: a later plain stop would otherwise exit 75 and be relaunched.
             runner._restart_detached = runner._restart_via_service = False
             chat_restart = getattr(runner, "_restart_command_source", None) is not None
@@ -347,9 +352,11 @@ def request_service_restart(runner) -> bool:
     stop has begun (``_run_restart`` closes admission in the tick it reads the plan)."""
     if request_restart(runner, detached=False, via_service=True):
         runner.__dict__.pop("_adopted_restart_plan", None)
+        add_dispatch_pause(runner, UPDATE)
         return True
     if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
         return False
+    add_dispatch_pause(runner, UPDATE)
     # Preserve the prior restart's relaunch plan so cancelling an update pause restores it intact.
     runner.__dict__.setdefault(
         "_adopted_restart_plan",
@@ -390,6 +397,8 @@ def cancel_update_pause(runner) -> dict[str, bool]:
     if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
         return {"cancelled": False, "plan_restored": False}
     prior_plan = runner.__dict__.pop("_adopted_restart_plan", None)
+    # The update's reason goes either way; a restored plan's restart is still pending and keeps its own.
+    drop_dispatch_pause(runner, UPDATE if prior_plan is not None else RESTART, UPDATE)
     if prior_plan is not None:
         runner._restart_detached, runner._restart_via_service = prior_plan
         logger.info("Restored prior pending restart plan after update-pause cancel")

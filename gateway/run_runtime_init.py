@@ -63,6 +63,8 @@ class GatewayRuntimeInitMixin:
         # ``_signal_initiated_shutdown``: SIGTERM/SIGINT with no planned-stop/takeover marker (container,
         # OOM, bare kill); _stop_impl must NOT persist gateway_state=stopped or container_boot won't restart.
         self._restart_requested = self._signal_initiated_shutdown = self._restart_task_started = False
+        # Kanban dispatch pause reasons -> epoch added (``gateway/dispatch_pause.py``); in-process only.
+        self._dispatch_pause_reasons: dict[str, float] = {}
         self._restart_detached = self._restart_via_service = self._detached_restart_helper_started = False
         self._restart_command_source: Optional[SessionSource] = None
         # Construction clock: bounds the /restart redelivery guard's window (missing dedup marker = stale).

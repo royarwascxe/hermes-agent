@@ -6,6 +6,7 @@ import argparse
 from typing import Callable
 
 from hermes_cli.subcommands._shared import add_accept_hooks_flag
+from hermes_cli.update_cmd_drain_report import GATEWAY_RESTART_PENDING_EXIT_CODE
 
 
 # `start`/`restart` on a named profile refuse while the default multiplexer serves it (a second gateway
@@ -14,11 +15,18 @@ _FORCE_SERVED_PROFILE_HELP = (
     "Start a separate gateway for this profile even when the default multiplexer already serves it "
     "(not recommended: two pollers on one bot token, port conflicts)")
 
-# `stop`/`restart` ask before interrupting live turns, cron jobs or background delegations.
+# `stop`/`restart` ask before going ahead while turns, cron jobs or background delegations are live; stop
+# (SIGTERM) interrupts them.
 _INTERRUPT_HELP = (
     "{verb} without asking even while sessions are live (turns, cron jobs, background delegations): "
     "they are interrupted. Without it the command names the live work and asks y/N (refuses when "
     "there is no terminal). --interrupt is the same flag")
+# `restart` is graceful (SIGUSR1 restart-when-idle): -y only skips the question, nothing is interrupted.
+_RESTART_YES_HELP = (
+    "Restart without asking even while sessions are live. The restart itself is graceful: it waits for "
+    "live work (turns, cron jobs, background delegations) to finish and, while it waits, pauses kanban "
+    "dispatch. Exits {code} if the restart is still pending when the wait budget runs out. "
+    "--interrupt is the same flag")
 
 
 class _GatewayCommandParser(argparse.ArgumentParser):
@@ -199,7 +207,7 @@ def build_gateway_parser(
     _flag(gateway_restart, "--all",
         help="Kill ALL gateway processes across all profiles before restarting")
     _flag(gateway_restart, "--force", help=_FORCE_SERVED_PROFILE_HELP)
-    _flag(gateway_restart, "-y", "--yes", "--interrupt", dest="interrupt", help=_INTERRUPT_HELP.format(verb="restart"))
+    _flag(gateway_restart, "-y", "--yes", "--interrupt", dest="interrupt", help=_RESTART_YES_HELP.format(code=GATEWAY_RESTART_PENDING_EXIT_CODE))
     _flag(gateway_restart, "--detach", help=(
         "Without an installed service, start the replacement in the background (as `gateway ensure` "
         "does) instead of in this terminal; used by apps that run the restart as a short-lived client"))

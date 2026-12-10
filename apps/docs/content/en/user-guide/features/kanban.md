@@ -1012,6 +1012,7 @@ All commands are also available as a slash command in the interactive CLI and in
 |------------|---------|--------------|
 | `kanban.max_in_progress` | unset (memory-derived) | Caps the number of simultaneously running tasks. When the board already has N running, the dispatcher skips spawning more — useful for slow workers (local LLMs, resource-constrained hosts) so they finish what they have before more pile up and time out. Unset derives a default from system memory (`MemTotal / 512 MiB`, clamped 2–8; no cap where memory is unreadable). Invalid or below-1 values log a warning and behave as unset. Live: an edit applies on the next dispatcher tick, no gateway restart. |
 | `kanban.max_in_progress_per_profile` | unset (unlimited) | Per-agent variant of `max_in_progress` — caps how many tasks any single assignee agent may run concurrently. Useful when one agent is slow or rate-limited but others should keep flowing. Applies alongside the board-wide `max_in_progress`; both must allow a spawn for it to proceed. Live like `max_in_progress`. |
+| `kanban.restart_drain_cap_min` | `45` | While a graceful gateway restart is pending, the dispatcher spawns no kanban or review run (see [Dispatch pauses while a restart is pending](#dispatch-pauses-while-a-restart-is-pending)). When the pause has lasted this many minutes and the gateway is still not idle, it logs one WARNING naming what it is still waiting on. Nothing is interrupted and spawning does not resume while the restart is pending. Must be an integer ≥ 1; anything else logs a warning and uses 45. Read at gateway start. |
 | `kanban.dispatch_profiles` | unset (any existing agent) | Per-home claim allowlist for boards shared across Hermes homes. When the key is present, this home's dispatcher only claims cards whose assignee is listed — fail-closed: an empty list, `null` or a bare `dispatch_profiles:` claims nothing, and a config read that fails logs a warning and claims nothing; other assignees land in `skipped_nonspawnable`. Only omitting the key means "any existing agent". `hermes kanban diagnostics` prints the resolved value for this home (`any`, the listed names, or `none (fail-closed: …)`). See [Shared boards across homes](#shared-boards-across-homes). |
 | `kanban.auto_promote_children` | `true` | After `decompose_triage_task()` produces children with no parent-blocker dependencies, they're automatically promoted to `ready` so the dispatcher can pick them up. Set to `false` to require manual review — children stay in `todo` until you promote them. |
 | `kanban.default_workdir` | unset | Board-level default working directory applied to new tasks when neither `--workspace` nor the task itself overrides it. Per-task `workspace:` still wins. |
@@ -1033,6 +1034,36 @@ that is empty or unreadable (as when an editor is mid-save), a `kanban` section 
 mapping, or a cap that is not a whole number. So a `max_spawn: 0` pause holds through a save.
 The interval, failure limit, stale timeout, orphan reconcile and default assignee settings are
 read once at gateway start.
+
+### Dispatch pauses while a restart is pending
+
+A graceful gateway restart (SIGUSR1, `/restart`, `hermes gateway restart`, or the updater's
+pause-for-update) waits until the gateway is idle. Every kanban run the dispatcher starts is
+another turn the gateway has to wait for, so while a restart is pending the embedded dispatcher
+starts no new kanban or review runs. It also skips auto-decompose. Each tick still reaps, reclaims,
+promotes and enforces timeouts. Running workers finish normally. Delegations from running cards,
+chat turns and cron jobs are not affected. The gateway logs this once and then at most every
+5 minutes:
+
+```
+kanban dispatcher: dispatch paused: restart pending since 2026-12-10T09:14:03Z (reasons: restart,update); running workers finish, no new kanban or review runs
+```
+
+If the pause is lifted in the same process, the gateway logs `kanban dispatcher: dispatch resumed
+(restart pause cleared)`. This happens when an update pause is cancelled with no `/restart` still
+waiting, or when a restart fails before the gateway starts stopping. The pause lives only in the
+gateway process, so the relaunched gateway dispatches as usual. The pause never changes
+`kanban.max_spawn`, and a configured `max_spawn: 0` stays in force after the pause lifts. After
+`kanban.restart_drain_cap_min` minutes (default 45) with the gateway still busy, the gateway logs a
+warning naming the work it is still waiting on.
+
+The pause is also published in `gateway_state.json` as `dispatch_paused`,
+`dispatch_pause_reasons` and `dispatch_paused_since`. `hermes kanban dispatch` and the standalone
+`hermes kanban daemon` respect it when the gateway that wrote the file is still alive (its `pid`
+is running and its process start time matches). A pass prints
+`dispatch paused (gateway restart pending since <time>, pid <pid>)` and spawns nothing.
+`hermes kanban dispatch --force` overrides the pause, the same way it overrides `max_spawn: 0`.
+A dead or recycled pid means the file is stale, and it is ignored.
 
 ### Scheduled parks wake on their deadline
 
