@@ -2775,6 +2775,17 @@ def _record_fire_ownership_lost(
         record_discarded_result(job, execution_id)
 
 
+# turn_finalizer appends this advisory to the answer for the person at the keyboard; a cron
+# report reaches people who cannot act on it. Stripped from delivered text only (the run
+# document keeps it).
+_VERIFIER_FOOTER_TAIL_RE = re.compile(
+    r"\s*⚠️?\s*File-mutation verifier:[^\n]*(?:\n[ \t]+•[^\n]*)*\s*\Z")
+
+
+def _strip_file_mutation_footer(text: str) -> str:
+    return _VERIFIER_FOOTER_TAIL_RE.sub("", text) if text else text
+
+
 def _compose_run_delivery(
     job: dict, *, success: bool, error, final_response: str, output_file,
     agent_declared: bool = False,
@@ -2796,7 +2807,7 @@ def _compose_run_delivery(
         from cron.scheduler_failure_copy import blocked_config_notice
         deliver_content = blocked_config_notice(job.get("name") or job["id"], _pf_text)
     elif success:
-        deliver_content = final_response
+        deliver_content = _strip_file_mutation_footer(final_response)
         _resolve_incidents_for_recovered_job(job)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
