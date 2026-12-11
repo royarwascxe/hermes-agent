@@ -21,11 +21,12 @@ _INTERRUPT_HELP = (
     "{verb} without asking even while sessions are live (turns, cron jobs, background delegations): "
     "they are interrupted. Without it the command names the live work and asks y/N (refuses when "
     "there is no terminal). --interrupt is the same flag")
-# `restart` is graceful (SIGUSR1 restart-when-idle): -y only skips the question, nothing is interrupted.
+# `restart` is graceful (SIGUSR1 restart-when-idle): -y only skips the question.
 _RESTART_YES_HELP = (
     "Restart without asking even while sessions are live. The restart itself is graceful: it waits for "
     "live work (turns, cron jobs, background delegations) to finish and, while it waits, pauses kanban "
-    "dispatch. Exits {code} if the restart is still pending when the wait budget runs out. "
+    "dispatch; after kanban.restart_drain_cap_min it interrupts managed kanban runs only (requeued, no "
+    "failure counted). Exits {code} if the restart is still pending when the wait budget runs out. "
     "--interrupt is the same flag")
 
 

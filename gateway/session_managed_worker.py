@@ -15,6 +15,7 @@ import sys
 import time
 
 from agent.managed_worker import ACTIVITY_FRAME, accept_result, activity_interval, encode_frame, read_frame
+from gateway.session_kanban import record_restart_reclaim, restart_reclaimed, turn_card
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
 
@@ -179,6 +180,9 @@ class ManagedWorker:
         self.stopped_at = None
         # The gateway restart/shutdown reason when that stop (not a user's) signalled this worker.
         self.stop_cause = None
+        # ``{'board', 'task_id', 'run_id'}`` when this worker runs a card attempt (the restart drain cap
+        # interrupts only these, ``gateway/restart_drain_cap.py``); None for a chat turn.
+        self.kanban_card = None
         self.writer = threading.Thread(target=self._write_controls, name='managed-control-writer', daemon=True)
         # One dedicated reader thread per worker (never the loop's shared default executor, which
         # parked pipe reads would exhaust). It reads one frame per demand, so the pipe keeps its
@@ -500,6 +504,15 @@ def _with_stop_cause(accepted, worker):
     return accepted
 
 
+async def _note_restart_reclaim(authority, policy, accepted):
+    """A card attempt the restart drain cap interrupted is booked a neutral requeue, not a crash
+    (``session_kanban.record_restart_reclaim``). Before settlement: the card's submitter reads the
+    attempt's result once the receipt is terminal."""
+    if restart_reclaimed(policy, accepted):
+        from gateway.session_runtime_workers import tracked_write
+        await tracked_write(authority, partial(record_restart_reclaim, policy))
+
+
 def _settled_session_usage(authority, session_id, accepted, execution_id=None):
     """A managed turn's ``message.complete.usage``: the worker exits with its turn, so the session-cumulative counters come from the rows its usage writes committed. A worker that compresses mid-turn ends on a child of this reservation's session; the owner's execution row records that tip (compression moves it in the same transaction), so the path from the tip back to the reservation plus the reservation's own compression ancestors is summed, and stale siblings or the conversation a branch came from never count."""
     from gateway.session_persistence import authority_persistence
@@ -714,6 +727,7 @@ async def execute_managed(authority, ref, row, policy):
     if spawned is None:
         return ''
     worker, process = spawned
+    worker.kanban_card = turn_card(policy)
     workers = authority._managed_workers
     # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
     # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
@@ -770,6 +784,7 @@ async def execute_managed(authority, ref, row, policy):
                 with suppress(subprocess.TimeoutExpired):
                     await asyncio.to_thread(process.wait, 10)
                 accepted = _with_stop_cause(accepted, worker)
+                await _note_restart_reclaim(authority, policy, accepted)
                 await _finalize_managed_refusal(authority, scope['session_id'], accepted)
                 # Like in-process execution, settlement belongs to the drain's stream lock.
                 authority.pending_results[row['admission_id']] = {

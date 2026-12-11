@@ -12,10 +12,11 @@ import sqlite3
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from gateway.dispatch_pause import dispatch_pause_state, iso_utc
 from gateway.kanban_watchers_common import _board_slugs, _cap_int, _positive_int_setting, logger
+from gateway.restart_drain_cap import interrupt_kanban_turns, live_kanban_turns
 from gateway.restart_when_idle import _idle, _log_view
 
 
@@ -273,13 +274,16 @@ class _KanbanDispatcher:
         self.disabled_corrupt_boards.pop(slug, None)
         return True
 
-    def tick_once_for_board(self, slug: str, max_spawn_override: Optional[int] = None) -> Optional[object]:
+    def tick_once_for_board(self, slug: str, max_spawn_override: Optional[int] = None,
+                            spawn_gate: Optional[Callable[[], bool]] = None) -> Optional[object]:
         """Run one dispatch_once for a specific board.
 
         The per-board DB is opened explicitly so boards never share a
         connection or claim across each other. ``max_spawn_override`` replaces
         the cap for this tick only (0 while a restart is pending); the shared
         settings are never written, so a configured pause stays in force.
+        ``spawn_gate`` is asked right before each spawn's claim (``dispatch_once``),
+        so a restart requested mid-tick holds every later spawn on every board.
         """
         conn = None
         fingerprint = self.board_db_fingerprint(slug)
@@ -288,6 +292,8 @@ class _KanbanDispatcher:
         kwargs = {k: v for k, v in asdict(self.settings).items() if k != "interval"}
         if max_spawn_override is not None:
             kwargs["max_spawn"] = max_spawn_override
+        if spawn_gate is not None:
+            kwargs["spawn_gate"] = spawn_gate
         try:
             # No explicit init_db(): connect() runs the migration once per
             # process (see the matching note in the notifier collector).
@@ -319,9 +325,11 @@ class _KanbanDispatcher:
                 with contextlib.suppress(Exception):
                     conn.close()
 
-    def tick_once(self, max_spawn_override: Optional[int] = None) -> list[tuple[str, Optional[object]]]:
+    def tick_once(self, max_spawn_override: Optional[int] = None,
+                  spawn_gate: Optional[Callable[[], bool]] = None) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug, max_spawn_override)) for slug in self._board_slugs()]
+        return [(slug, self.tick_once_for_board(slug, max_spawn_override, spawn_gate=spawn_gate))
+                for slug in self._board_slugs()]
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
@@ -450,10 +458,11 @@ def _log_spawn_results(results: Optional[list]) -> bool:
     return any_spawned
 
 
-# The dispatcher's view of a restart pause (gateway/dispatch_pause.py). The cap only warns: no
-# existing mechanism interrupts one managed kanban turn without charging the card a failure (an
-# interrupted turn exits 130 and is booked ``crashed``), so nothing is interrupted here.
+# The dispatcher's view of a restart pause (gateway/dispatch_pause.py) and its drain cap
+# (gateway/restart_drain_cap.py): at the cap only managed kanban turns are interrupted, requeued
+# with no failure charged; everything else is still waited for, and spawning stays paused.
 PAUSED_LOG_EVERY_S = 300.0
+CAP_WAITING_LOG_EVERY_S = 600.0
 
 
 class DispatchPauseMonitor:
@@ -463,7 +472,8 @@ class DispatchPauseMonitor:
         self.cap_min = cap_min
         self._paused = False
         self._last_log: Optional[float] = None
-        self._cap_warned = False
+        self._cap_fired = False
+        self._cap_last_warn: Optional[float] = None
 
     def observe(self, runner, now: Optional[float] = None) -> bool:
         """True when this tick must spawn nothing (any pause reason is set)."""
@@ -472,7 +482,7 @@ class DispatchPauseMonitor:
         if not reasons:
             if self._paused:
                 logger.info("kanban dispatcher: dispatch resumed (restart pause cleared)")
-            self._paused, self._last_log, self._cap_warned = False, None, False
+            self._paused, self._last_log, self._cap_fired, self._cap_last_warn = False, None, False, None
             return False
         if self._last_log is None or now - self._last_log >= PAUSED_LOG_EVERY_S:
             logger.info("kanban dispatcher: dispatch paused: restart pending since %s (reasons: %s); "
@@ -480,8 +490,25 @@ class DispatchPauseMonitor:
                         iso_utc(since), ",".join(sorted(reasons)))
             self._last_log = now
         self._paused = True
-        if not self._cap_warned and now - since >= self.cap_min * 60 and not _idle(runner):
-            logger.warning("kanban dispatcher: restart pending for %d min past kanban.restart_drain_cap_min; "
-                           "still waiting on: %s", int((now - since) // 60), _log_view(runner._describe_active_work()))
-            self._cap_warned = True
+        if now - since >= self.cap_min * 60 and not _idle(runner):
+            self._past_cap(runner, now, since)
         return True
+
+    def _past_cap(self, runner, now: float, since: float) -> None:
+        """Once per pause at the cap: interrupt every managed kanban turn, loudly. Every later tick
+        stops a kanban turn that appeared since (one mid-spawn at the cap) with the same warning,
+        and while chat, cron or anything else still holds the restart, warns every 10 min."""
+        turns = interrupt_kanban_turns(runner)
+        if turns or not self._cap_fired:
+            kanban = {turn.session_id for turn in live_kanban_turns(runner)} | {turn.session_id for turn in turns}
+            others = [unit for unit in runner._describe_active_work()
+                      if not (unit.get("kind") == "managed" and unit.get("session") in kanban)]
+            logger.warning("kanban dispatcher: restart drain cap (%d min) hit; interrupting managed kanban runs: %s; "
+                           "still waiting on: %s", self.cap_min,
+                           ", ".join(str(turn.task_id) for turn in turns) or "none", _log_view(others))
+            self._cap_fired, self._cap_last_warn = True, now
+        elif now - self._cap_last_warn >= CAP_WAITING_LOG_EVERY_S:
+            logger.warning("kanban dispatcher: restart still pending %d min after the restart drain cap (%d min); "
+                           "spawning stays paused; still waiting on: %s", int((now - since) // 60) - self.cap_min,
+                           self.cap_min, _log_view(runner._describe_active_work()))
+            self._cap_last_warn = now

@@ -307,3 +307,52 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     result, bound = latest('worker_result'), latest('worker_bound')
     pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
     return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+
+
+# The gateway's restart drain cap (``gateway/restart_drain_cap.py``) interrupts a managed card
+# attempt so a pending restart can land; its owner books ``KANBAN_RESTART_RECLAIM_EXIT_CODE``.
+RESTART_DRAIN_CAP_REASON = "restart_drain_cap"
+# The reclaim that blocks the card instead: one that holds every restart must not loop.
+RESTART_RECLAIM_BLOCK_AT = 2
+
+
+def restart_reclaim_dead_worker(pid, claimer, code):
+    """The crash sweep's booking for a restart drain cap reclaim: a ``reclaimed`` run and event,
+    back to the source phase, no ``_record_task_failure`` (like a rate-limit requeue)."""
+    from hermes_cli.kanban_db_dispatch import _DeadWorker
+    return _DeadWorker(
+        "restart_reclaimed", code,
+        f"pid {pid} interrupted by the gateway restart drain cap; requeued without counting a failure",
+        "reclaimed",
+        {"reason": RESTART_DRAIN_CAP_REASON, "restart_drain_cap": True, "pid": pid, "claimer": claimer,
+         "exit_code": code},
+        restart_reclaimed=True,
+    )
+
+
+def restart_reclaim_status(conn, task_id, dead, retry_status):
+    """The status a restart drain cap reclaim leaves *task_id* in: its source phase, or ``blocked``
+    on its ``RESTART_RECLAIM_BLOCK_AT``-th such reclaim since its last unblock (an operator's unblock
+    is a fresh budget). The blocking booking turns *dead*'s event into a ``blocked`` event, which
+    ``recompute_ready`` treats as sticky (only an unblock releases it). Neither path touches
+    ``consecutive_failures``."""
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='reclaimed' AND id > COALESCE("
+        "(SELECT MAX(id) FROM task_events WHERE task_id=? AND kind='unblocked'), 0)", (task_id, task_id)).fetchall()
+    reclaims = 1 + sum(1 for row in rows if _restart_reclaim_payload(row["payload"]))
+    dead.event_payload["restart_reclaims"] = reclaims
+    if reclaims < RESTART_RECLAIM_BLOCK_AT:
+        return retry_status
+    dead.event_kind = "blocked"
+    dead.error_text = ("restart drain cap: reclaimed twice (kanban.restart_drain_cap_min) while it held a pending "
+                       "gateway restart; blocked so it cannot hold the next one. Unblock to run it again.")
+    dead.event_payload.update(reason=dead.error_text, kind=None, source_status=retry_status)
+    return "blocked"
+
+
+def _restart_reclaim_payload(raw) -> bool:
+    try:
+        payload = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return False
+    return isinstance(payload, dict) and payload.get("restart_drain_cap") is True

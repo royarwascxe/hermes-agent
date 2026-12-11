@@ -1866,9 +1866,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # the global caps allow; blocked tasks defer to the next tick. None = no per-profile cap. Useful
         # when fan-out would saturate one profile's model/API quota/browser pool.
         "max_in_progress_per_profile": None,
-        # Minutes a pending graceful restart may pause kanban dispatch (no new kanban or review runs
-        # while the gateway waits for idle) before the gateway logs one WARNING naming what it still
-        # waits on. Integer >= 1; anything else logs a warning and uses 45. Read at gateway start.
+        # Minutes a pending graceful restart may pause kanban dispatch before the gateway interrupts
+        # its managed kanban runs (requeued, no failure counted; a card's 2nd such reclaim blocks it).
+        # Other work is still waited for. Integer >= 1; else a warning and 45. Read at gateway start.
         "restart_drain_cap_min": 45,
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing

@@ -62,20 +62,30 @@ def _write_config(home: Path, text: str) -> None:
     (home / "config.yaml").write_text(text, encoding="utf-8")
 
 
-def _drive(monkeypatch, runner, *, ticks: int, auto_decompose: bool = False) -> dict:
-    """Run the real dispatcher loop for ``ticks`` ticks; returns what the dispatcher was asked."""
+def _drive(monkeypatch, runner, *, ticks: int, auto_decompose: bool = False, on_decompose=None,
+           after_board=None) -> dict:
+    """Run the real dispatcher loop for ``ticks`` ticks; returns what the dispatcher was asked.
+    ``on_decompose`` / ``after_board(slug)`` run inside the tick (a restart requested mid-tick)."""
     seen = {"overrides": [], "decompose": 0, "settings_max_spawn": []}
 
     class _Recording(kwd._KanbanDispatcher):
         def auto_decompose_tick(self, auto_decompose_per_tick):
             seen["decompose"] += 1
+            if on_decompose is not None:
+                on_decompose()
             return 0
 
-        def tick_once(self, max_spawn_override=None):
+        def tick_once_for_board(self, slug, max_spawn_override=None, **gate):
+            out = super().tick_once_for_board(slug, max_spawn_override, **gate)
+            if after_board is not None:
+                after_board(slug)
+            return out
+
+        def tick_once(self, max_spawn_override=None, spawn_gate=None):
             seen["overrides"].append(max_spawn_override)
             if len(seen["overrides"]) >= ticks:  # before the tick: a raising tick must not loop forever
                 runner._running = False
-            out = super().tick_once(max_spawn_override)
+            out = super().tick_once(max_spawn_override, **({"spawn_gate": spawn_gate} if spawn_gate else {}))
             seen["settings_max_spawn"].append(self.settings.max_spawn)
             return out
 
@@ -244,25 +254,6 @@ async def test_the_pause_is_published_for_out_of_gateway_dispatchers(tmp_path, m
     await asyncio.sleep(0)
 
 
-def test_past_the_cap_one_warning_names_the_live_work_and_nothing_resumes(monkeypatch, caplog):
-    caplog.set_level(logging.INFO, logger=kwd.logger.name)
-    monkeypatch.setattr(kwd, "_idle", lambda runner: not runner._active)
-    runner = _WaitingRunner()
-    add_dispatch_pause(runner, "restart")
-    since = dispatch_pause_state(runner)[1]
-    monitor = kwd.DispatchPauseMonitor(45)
-
-    assert monitor.observe(runner, now=since + 44 * 60) is True
-    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
-    for minutes in (46, 50, 120):
-        assert monitor.observe(runner, now=since + minutes * 60) is True  # still paused past the cap
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert warnings == ["kanban dispatcher: restart pending for 46 min past kanban.restart_drain_cap_min; "
-                        "still waiting on: chat(session=agent:default:local:dm:1)"]
-    # The paused line repeats at most every 5 minutes: at 44 (first tick here), 50 and 120, not 46.
-    assert len(_messages(caplog, _PAUSED)) == 3
-
-
 def test_restart_drain_cap_min_reads_from_config_yaml(tmp_path, monkeypatch, caplog):
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -278,3 +269,61 @@ def test_restart_drain_cap_min_reads_from_config_yaml(tmp_path, monkeypatch, cap
         with caplog.at_level(logging.WARNING, logger="gateway.run"):
             assert restart_drain_cap_min(load_config().get("kanban", {})) == DEFAULT_RESTART_DRAIN_CAP_MIN
         assert len(caplog.records) == 1, bad
+
+
+# The pause is decided at the spawn boundary, not once per tick: a restart requested after the
+# tick's sample (during auto-decompose, between boards, between the ready and review lanes) must
+# hold every later spawn of that same tick.
+
+def test_a_restart_requested_during_auto_decompose_spawns_nothing_that_tick(board, monkeypatch):
+    with kbc.connect() as conn:
+        kb.create_task(conn, title="queued", assignee="worker")
+    runner = _bare_runner()
+
+    seen = _drive(monkeypatch, runner, ticks=1, auto_decompose=True,
+                  on_decompose=lambda: add_dispatch_pause(runner, "restart"))
+
+    assert seen["decompose"] == 1 and seen["overrides"] == [None]  # the tick sampled "not paused"
+    assert board["spawned"] == []
+
+
+def test_a_restart_requested_between_boards_holds_the_next_board(board, monkeypatch):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("second")
+    with kbc.connect() as conn:
+        first = kb.create_task(conn, title="board one", assignee="worker")
+    with kbc.connect(board="second") as conn:
+        second = kb.create_task(conn, title="board two", assignee="worker")
+    runner = _bare_runner()
+
+    def restart_after_first(slug):
+        if slug == kb.DEFAULT_BOARD:
+            add_dispatch_pause(runner, "restart")
+
+    _drive(monkeypatch, runner, ticks=1, after_board=restart_after_first)
+
+    assert board["spawned"] == [first]
+    with kbc.connect(board="second") as conn:
+        assert kb.get_task(conn, second).status == "ready"  # never claimed: no claim to unwind
+
+
+def test_a_restart_requested_between_the_ready_and_review_lanes_holds_the_review_spawn(board, monkeypatch):
+    _write_config(board["home"], "kanban:\n  dispatch_interval_seconds: 1\n  review_dispatch: true\n")
+    with kbc.connect() as conn:
+        ready = kb.create_task(conn, title="ready work", assignee="worker")
+        review = kb.create_task(conn, title="awaiting review", assignee="reviewer")
+        claimed = kb.claim_task(conn, review)
+        assert kb.request_review(conn, review, summary="done", expected_run_id=claimed.current_run_id)
+    runner = _bare_runner()
+
+    def spawn_then_restart(task, workspace, *, board=None):
+        board_spawned.append(task.id)
+        add_dispatch_pause(runner, "restart")  # the restart lands while the ready spawn runs
+
+    board_spawned = board["spawned"]
+    monkeypatch.setattr(kbd, "_default_spawn", spawn_then_restart)
+    _drive(monkeypatch, runner, ticks=1)
+
+    assert board_spawned == [ready]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, review).status == "review"

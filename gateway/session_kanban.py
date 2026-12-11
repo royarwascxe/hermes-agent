@@ -333,6 +333,64 @@ def _record_worker_result(context, code, last_output, pending_steer=None):
                 run_id=context['run_id'])
 
 
+# The stop cause the gateway's restart drain cap sends a managed card turn (``gateway/restart_drain_cap.py``).
+# It never reaches the worker (Stop carries no message); the owner keeps it on ``ManagedWorker.stop_cause``.
+RESTART_DRAIN_CAP_STOP_CAUSE = 'restart_drain_cap'
+
+
+def turn_card(policy):
+    """``{'board', 'task_id', 'run_id'}`` for a card attempt's policy, else None (a chat turn). Read with
+    ``get``: it only tags the worker for the restart drain cap and must never fail the turn it tags."""
+    context = json.loads(getattr(policy, 'kanban_json', None) or 'null')
+    return {key: context.get(key) for key in ('board', 'task_id', 'run_id')} if context else None
+
+
+def restart_reclaimed(policy, accepted):
+    """True when a card attempt's settled result is the restart drain cap's interruption."""
+    return (getattr(policy, 'kanban_json', None) is not None and bool(accepted.get('interrupted'))
+            and accepted.get('interrupt_message') == RESTART_DRAIN_CAP_STOP_CAUSE)
+
+
+def record_restart_reclaim(policy):
+    """Book the restart drain cap's interruption on the attempt's own record: a ``worker_result``
+    with ``KANBAN_RESTART_RECLAIM_EXIT_CODE`` (the crash sweep requeues it, no failure charged).
+
+    The worker already wrote 130 for its interrupted turn without knowing why (Stop carries no
+    cause); the owner, which sent the Stop, appends the verdict after it, under the bound
+    interpreter's pid and claim, so ``managed_run_exit_code`` and the submitter's own exit (the
+    latest ``worker_result``) both read it. Like ``record_worker_loss`` it writes the absolute board
+    path the policy froze, so no profile-scoped resolution runs here. Dropped (False) when the card
+    has moved past the run (completed under the Stop, reclaimed): it says nothing about it then.
+    It must land before the admission settles: the submitter reads the result once the receipt is
+    terminal. A board that cannot be written is logged and the attempt keeps the worker's own 130
+    (booked a crash, as before): settlement never waits on, or fails with, this note.
+    """
+    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli import kanban_db as kb
+    context = json.loads(policy.kanban_json)
+    task_id, run_id, lock = context['task_id'], int(context['run_id']), context['claim_lock']
+
+    def latest(conn, kind):
+        row = conn.execute('SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind=? ORDER BY id DESC LIMIT 1',
+                           (task_id, run_id, kind)).fetchone()
+        return json.loads(row[0]) if row else {}
+    try:
+        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+            row = conn.execute('SELECT status, current_run_id, claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
+            bound = latest(conn, 'worker_bound')
+            if row is None or tuple(row) != ('running', run_id, lock) or bound.get('claim_lock') != lock:
+                return False
+            kb._append_event(conn, task_id, 'worker_result',
+                {'pid': bound.get('pid'), 'claim_lock': lock, 'exit_code': kb.KANBAN_RESTART_RECLAIM_EXIT_CODE,
+                 'last_output': latest(conn, 'worker_result').get('last_output', ''),
+                 'stop_cause': RESTART_DRAIN_CAP_STOP_CAUSE}, run_id=run_id)
+    except (OSError, ValueError, sqlite3.Error):
+        import logging
+        logging.getLogger(__name__).exception('kanban restart-reclaim record failed for %s run %s', task_id, run_id)
+        return False
+    return True
+
+
 def record_worker_loss(policy, reason, *, pid=None, bound=False):
     """Append a run-scoped ``worker_lost`` event for this attempt to the card's board.
 

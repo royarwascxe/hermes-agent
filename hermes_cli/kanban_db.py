@@ -289,8 +289,7 @@ DEFAULT_CLAIM_TTL_SECONDS = 15 * 60
 # #31752, so any genuinely active worker keeps its heartbeat fresh as a side effect of normal API traffic.
 DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS = 60 * 60
 
-# Grace when a host-local worker survived termination (e.g. parked in D state
-# under memory.high, SIGKILL pending): releasing now would spawn a duplicate.
+# Grace when a host-local worker survived termination (D state, SIGKILL pending): releasing now duplicates it.
 RECLAIM_DEFER_GRACE_SECONDS = 120
 
 
@@ -302,18 +301,19 @@ def _resolve_claim_ttl_seconds(ttl_seconds: Optional[int] = None) -> int:
     return _env_int("HERMES_KANBAN_CLAIM_TTL_SECONDS", DEFAULT_CLAIM_TTL_SECONDS, minimum=1)
 
 
-# ``detect_crashed_workers`` skips ``_pid_alive`` this long after start: the
-# fork -> /proc window can report a fresh worker dead.
+# ``detect_crashed_workers`` skips ``_pid_alive`` this long after start (fork -> /proc window).
 DEFAULT_CRASH_GRACE_SECONDS = 30
 
-# Worker exit "provider rate-limited": released WITHOUT counting a failure (the
-# breaker must never trip on a throttle). 75 == BSD EX_TEMPFAIL.
+# Worker exit "provider rate-limited": released WITHOUT counting a failure. 75 == BSD EX_TEMPFAIL.
 KANBAN_RATE_LIMIT_EXIT_CODE = 75
 
-# Worker exit "provider rejected the configuration": credential revoked (401/403), model gone
-# (404), TLS chain broken — a retry cannot fix it, so the dispatcher parks the card blocked on
-# the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
+# Worker exit "provider rejected the configuration" (401/403, model gone, TLS chain broken): no retry
+# can fix it, so the dispatcher parks the card blocked on the FIRST occurrence. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
+
+# Owner-recorded exit of a managed turn the gateway's restart drain cap interrupted: requeued with no
+# failure charged. 79: unused anywhere, past sysexits (64-78), below 126/127 and the 128+signal range.
+KANBAN_RESTART_RECLAIM_EXIT_CODE = 79
 
 
 def _resolve_crash_grace_seconds() -> int:

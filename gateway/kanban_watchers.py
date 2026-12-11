@@ -25,7 +25,7 @@ from gateway.kanban_watchers_common import (
     _to_thread_process_service,
     logger,
 )
-from gateway.dispatch_pause import restart_drain_cap_min
+from gateway.dispatch_pause import restart_drain_cap_min, spawn_allowed
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.kanban_watchers_dispatcher import (
     DispatchPauseMonitor,
@@ -317,9 +317,11 @@ class GatewayKanbanWatchersMixin:
                     if _ad_enabled and not restart_paused:
                         await _to_thread_process_service(dispatcher.auto_decompose_tick, _ad_per_tick)
                     # Paused ticks still reap, reclaim, promote and enforce timeouts; cap 0 spawns
-                    # no ready or review run, and the configured cap is left untouched.
-                    tick = functools.partial(dispatcher.tick_once, max_spawn_override=0) if restart_paused \
-                        else dispatcher.tick_once
+                    # no ready or review run, and the configured cap is left untouched. The sample
+                    # above is a tick's view only: a restart requested after it (during auto-decompose,
+                    # between boards or lanes) is caught by the gate asked right before each spawn.
+                    tick = functools.partial(dispatcher.tick_once, max_spawn_override=0 if restart_paused else None,
+                                             spawn_gate=functools.partial(spawn_allowed, self))
                     results = await _to_thread_process_service(tick)
                     any_spawned = _log_spawn_results(results)
                     if restart_paused:  # an intended hold, not a stuck dispatcher

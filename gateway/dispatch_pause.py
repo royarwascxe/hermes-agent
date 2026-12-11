@@ -13,20 +13,23 @@ the tick overrides its cap to 0 and the configured value keeps its own meaning.
 The pause is published in ``gateway_state.json`` (``dispatch_paused``, ``dispatch_pause_reasons``,
 ``dispatch_paused_since``) and :func:`gateway_restart_pause` reads it back for the dispatch paths
 outside the gateway (``hermes kanban dispatch``, ``hermes kanban daemon``): their workers' turns
-would land in the waiting gateway too. A record only counts while its writer is alive: its ``pid``
-exists and, when the record carries the process start time, it matches (a recycled pid is a stale
-record). That read is cheap and never raises: an unreadable file is "not paused".
+would land in the waiting gateway too. A record only counts while its writer is provably alive: its
+``pid`` AND recorded ``start_time`` are present and ``get_process_start_time(pid)`` returns that same
+value. A pid-only record, a recycled pid, or a host that cannot report a start time is "not paused":
+an unverifiable record must never hold dispatch. The reader validates every field it uses before
+anything formats it, never raises, and treats an unreadable or missing file as "not paused".
 """
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from gateway.status import _pid_exists, get_process_start_time, publish_runtime_status, read_runtime_status
+from gateway.status import get_process_start_time, publish_runtime_status, read_runtime_status
 from hermes_constants import get_process_hermes_home
 
 logger = logging.getLogger("gateway.run")
@@ -46,6 +49,12 @@ def dispatch_pause_state(runner) -> tuple[set[str], Optional[float]]:
     """``(reasons, since)``: ``since`` is the epoch of the oldest live reason, None when not paused."""
     reasons = getattr(runner, "_dispatch_pause_reasons", None) or {}
     return set(reasons), (min(reasons.values()) if reasons else None)
+
+
+def spawn_allowed(runner) -> bool:
+    """The spawn boundary's check, asked right before each kanban spawn claims its card. It runs on
+    the dispatcher's worker thread: ``bool`` of the reasons dict is one atomic read, never a mutation."""
+    return not getattr(runner, "_dispatch_pause_reasons", None)
 
 
 def dispatch_pause_status_fields(runner) -> dict[str, Any]:
@@ -105,20 +114,36 @@ class GatewayRestartPause:
         return f"gateway restart pending since {since}, pid {self.pid}"
 
 
+# A ``dispatch_paused_since`` further ahead of this host's clock than this is not a timestamp it wrote.
+_SINCE_FUTURE_SLACK_S = 300.0
+
+
+def _int_field(value: object) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _valid_since(value: object, now: float) -> Optional[float]:
+    """The record's pause start as an epoch, or None ("since unknown") when it is not a finite,
+    positive number at most ``_SINCE_FUTURE_SLACK_S`` ahead of now."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    since = float(value)
+    return since if math.isfinite(since) and 0 < since <= now + _SINCE_FUTURE_SLACK_S else None
+
+
 def _live_pause(record: object) -> Optional[GatewayRestartPause]:
     # ``restart_requested`` is the gate: every status write restamps it, while a carried-over
     # ``dispatch_paused`` could outlive its process in a record a relaunch has not rewritten yet.
     # A pause reason is only ever set while a restart is requested, so this misses none.
-    if not isinstance(record, dict) or not record.get("restart_requested"):
+    if not isinstance(record, dict) or record.get("restart_requested") is not True:
         return None
-    pid = record.get("pid")
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or not _pid_exists(pid):
-        return None
-    recorded_start = record.get("start_time")
-    if recorded_start is not None and get_process_start_time(pid) != recorded_start:
-        return None
-    since = record.get("dispatch_paused_since")
-    return GatewayRestartPause(pid=pid, since=float(since) if isinstance(since, (int, float)) else None)
+    pid, recorded_start = _int_field(record.get("pid")), _int_field(record.get("start_time"))
+    if pid is None or pid <= 0 or recorded_start is None:
+        return None  # no verifiable identity: a pid alone may be anyone's by now
+    live_start = get_process_start_time(pid)
+    if live_start is None or live_start != recorded_start:
+        return None  # dead, recycled, or this host cannot say: never hold dispatch on a guess
+    return GatewayRestartPause(pid=pid, since=_valid_since(record.get("dispatch_paused_since"), time.time()))
 
 
 def gateway_restart_pause(kanban_root: Path) -> Optional[GatewayRestartPause]:
